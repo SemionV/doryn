@@ -1,16 +1,16 @@
 #pragma once
 
 #include <atomic>
+#include <optional>
 #include <dory/types.h>
 #include <dory/data-structures/memory-reclamation/janitor.h>
-#include <dory/data-structures/memory-reclamation/hazardPointers.h>
 #include <dory/data-structures/containers/lockfree/resources/node.h>
 
 namespace dory::data_structures::containers::lockfree
 {
-    /// Documentation is available here: docs/components/data-structures/hazardTreiberStack.md
+    /// Documentation is available here: docs/components/data-structures/containers/lockfree/treiberStack.md
     template <typename T, typename TDomain, typename TAllocator, LabelType AllocLabel = {}>
-    class HazardTreiberStack
+    class TreiberStack
     {
     private:
         using NodeType = resources::Node<T>;
@@ -21,14 +21,14 @@ namespace dory::data_structures::containers::lockfree
         memory_reclamation::ObjectJanitor<NodeType, TAllocator> _janitor;
 
     public:
-        explicit HazardTreiberStack(TDomain& domain, TAllocator& allocator) noexcept :
+        explicit TreiberStack(TDomain& domain, TAllocator& allocator) noexcept :
             _domain(domain),
             _allocator(allocator),
             _janitor(allocator)
         {}
 
-        HazardTreiberStack(const HazardTreiberStack&) = delete;
-        HazardTreiberStack& operator=(const HazardTreiberStack&) = delete;
+        TreiberStack(const TreiberStack&) = delete;
+        TreiberStack& operator=(const TreiberStack&) = delete;
 
         template <typename U>
         void push(U&& value)
@@ -49,33 +49,38 @@ namespace dory::data_structures::containers::lockfree
 
         std::optional<T> pop(ThreadId threadIndex)
         {
-            auto guard = _domain.makeGuard(threadIndex, 0);
+            NodeType* head = nullptr;
+            std::optional<T> result;
 
-            for (;;)
             {
-                NodeType* head = guard.protectAtomicPointer(_head);
-                if (!head)
-                    return std::nullopt;
+                auto guard = _domain.makeGuard(threadIndex, 0);
 
-                NodeType* next = head->next;
-
-                if (_head.compare_exchange_weak(
-                        head,
-                        next,
-                        std::memory_order_acq_rel,
-                        std::memory_order_acquire))
+                for (;;)
                 {
-                    std::optional<T> result { std::move(head->value) };
+                    head = guard.protectPointer(_head);
+                    if (!head)
+                        return std::nullopt;
 
-                    // Clear hazard before retirement scan opportunities elsewhere.
-                    guard.reset();
+                    NodeType* next = head->next;
 
-                    _domain.retire(threadIndex, head, &_janitor);
-                    return result;
+                    if (_head.compare_exchange_weak(
+                            head,
+                            next,
+                            std::memory_order_acq_rel,
+                            std::memory_order_acquire))
+                    {
+                        result.emplace(std::move(head->value));
+                        break;
+                    }
+
+                    // CAS failed; loop and re-protect the new head.
                 }
-
-                // CAS failed; loop and re-protect the new head.
             }
+
+            // Retire after the guard is gone: the node is already unlinked, and outside the critical section
+            // (EBR) the retiring thread doesn't hold back the epoch its own node is waiting for.
+            _domain.retire(threadIndex, head, &_janitor);
+            return result;
         }
 
         [[nodiscard]] bool empty() const noexcept

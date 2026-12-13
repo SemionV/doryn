@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <dory/base.h>
 #include "types.h"
 
@@ -17,15 +18,13 @@ namespace dory::data_structures::memory_reclamation
     public:
         MemoryReclamationDomain() = default;
 
-        ~MemoryReclamationDomain()
-        {
-            drain();
-        }
+        //Derived domains call drain() in their own destructors: here the derived part is already destroyed
+        ~MemoryReclamationDomain() = default;
 
         //Map pointer token to a pointer slot in domain
-        SizeType getPointerSlot(ThreadId threadId, PointerToken pointerToken)
+        SizeType getSlotIndex(ThreadId threadId, PointerToken pointerToken)
         {
-            return this->implRef().getPointerSlotImpl(threadId, pointerToken);
+            return this->implRef().getSlotIndexImpl(threadId, pointerToken);
         }
 
         //Enter critical section
@@ -54,9 +53,9 @@ namespace dory::data_structures::memory_reclamation
 
         //Occupy slot with atomic pointer
         template <typename T>
-        T* occupyAtomicPointerSlot(std::atomic<T*>& src, const SizeType pointerSlot)
+        T* occupyPointerSlot(const std::atomic<T*>& src, const SizeType pointerSlot)
         {
-            return this->implRef().occupyAtomicPointerSlotImpl(src, pointerSlot);
+            return this->implRef().occupyPointerSlotImpl(src, pointerSlot);
         }
 
         //Try to advance epoch(frame)
@@ -82,7 +81,7 @@ namespace dory::data_structures::memory_reclamation
             assert::debug(threadIndex < TDomainTraits::maxThreads, "MemoryReclamation::Domain::makeGuard: Thread index is out of range");
             assert::debug(pointerToken < TDomainTraits::pointerSlotsPerThread, "MemoryReclamation::Domain::makeGuard: Thread slot index is out of range");
 
-            return typename TDomainTraits::GuardType(this->implRef(), threadIndex, getPointerSlot(threadIndex, pointerToken));
+            return typename TDomainTraits::GuardType(this->implRef(), threadIndex, getSlotIndex(threadIndex, pointerToken));
         }
 
         static constexpr SizeType getMaxThreads()
@@ -97,6 +96,9 @@ namespace dory::data_structures::memory_reclamation
 
         void drain()
         {
+            //A node retired in the current epoch needs two epoch advances before it is safe to free.
+            //collectAll() advances once, so advance once more first. No-op for hazard pointers.
+            tryAdvanceEpoch();
             collectAll();
         }
 

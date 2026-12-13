@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+#include <atomic>
+#include <thread>
 #include <vector>
 
 #include <dory/data-structures/memory-reclamation/hazardPointers.h>
@@ -22,6 +24,28 @@ namespace dory::data_structures::memory_reclamation::hazard_pointers::tests
         void cleanup(void* ptr) noexcept override
         {
             cleaned.push_back(ptr);
+        }
+    };
+
+    struct PoisonableNode
+    {
+        static constexpr int alive = 1;
+        static constexpr int poisoned = -1;
+
+        std::atomic<int> state { alive };
+    };
+
+    // Poisons instead of freeing, so a use-after-reclaim is detected without crashing.
+    class PoisoningJanitor final : public Janitor
+    {
+    public:
+        std::vector<PoisonableNode*> reclaimed;
+
+        void cleanup(void* ptr) noexcept override
+        {
+            auto* node = static_cast<PoisonableNode*>(ptr);
+            node->state.store(PoisonableNode::poisoned, std::memory_order_relaxed);
+            reclaimed.push_back(node);
         }
     };
 
@@ -51,7 +75,7 @@ namespace dory::data_structures::memory_reclamation::hazard_pointers::tests
 
         {
             auto guard = domain.makeGuard(0, 0);
-            guard.protectPointer(&node);
+            guard.publishPointer(&node);
 
             EXPECT_TRUE(domain.isHazard(&node));
         }
@@ -66,7 +90,7 @@ namespace dory::data_structures::memory_reclamation::hazard_pointers::tests
 
         {
             auto guard1 = domain.makeGuard(0, 0);
-            guard1.protectPointer(&node);
+            guard1.publishPointer(&node);
 
             EXPECT_TRUE(domain.isHazard(&node));
 
@@ -90,13 +114,99 @@ namespace dory::data_structures::memory_reclamation::hazard_pointers::tests
         std::atomic<TestNode*> src { &node };
 
         auto guard = domain.makeGuard(0, 1);
-        TestNode* protectedPtr = guard.protectAtomicPointer(src);
+        TestNode* protectedPtr = guard.protectPointer(src);
 
         EXPECT_EQ(protectedPtr, &node);
         EXPECT_TRUE(domain.isHazard(&node));
 
         guard.reset();
         EXPECT_FALSE(domain.isHazard(&node));
+    }
+
+    TEST(HazardPointersTest, ProtectPointerFromConstAtomicPublishesHazard)
+    {
+        DomainType<2, 2, 8> domain;
+
+        TestNode node { 5 };
+        std::atomic<TestNode*> src { &node };
+        const std::atomic<TestNode*>& constSrc = src;
+
+        auto guard = domain.makeGuard(0, 0);
+        TestNode* protectedPtr = guard.protectPointer(constSrc);
+
+        // A const atomic source must bind to the validating protectPointer overload.
+        EXPECT_EQ(protectedPtr, &node);
+        EXPECT_TRUE(domain.isHazard(&node));
+    }
+
+    TEST(HazardPointersTest, ProtectPointerFromNullAtomicReturnsNullAndPublishesNoHazard)
+    {
+        DomainType<2, 2, 8> domain;
+
+        TestNode node { 3 };
+        std::atomic<TestNode*> src { nullptr };
+
+        auto guard = domain.makeGuard(0, 0);
+        guard.publishPointer(&node);
+
+        // Protecting from a null source replaces the previous hazard in the same slot.
+        TestNode* protectedPtr = guard.protectPointer(src);
+
+        EXPECT_EQ(protectedPtr, nullptr);
+        EXPECT_FALSE(domain.isHazard(&node));
+    }
+
+    TEST(HazardPointersTest, ProtectedPointerIsNeverReclaimedWhileInUse)
+    {
+        constexpr int readerCount = 3;
+        constexpr int replacements = 20000;
+
+        PoisoningJanitor janitor;
+        std::atomic<PoisonableNode*> src { new PoisonableNode() };
+        std::atomic<bool> stop { false };
+        std::atomic<int> poisonedReads { 0 };
+
+        {
+            DomainType<readerCount + 1, 1, 64> domain;
+
+            std::vector<std::thread> readers;
+            readers.reserve(readerCount);
+
+            for (int r = 0; r < readerCount; ++r)
+            {
+                readers.emplace_back([&, r]
+                {
+                    auto guard = domain.makeGuard(static_cast<ThreadId>(r + 1), 0);
+
+                    while (!stop.load(std::memory_order_acquire))
+                    {
+                        PoisonableNode* node = guard.protectPointer(src);
+                        if (node->state.load(std::memory_order_relaxed) != PoisonableNode::alive)
+                            poisonedReads.fetch_add(1, std::memory_order_relaxed);
+                    }
+                });
+            }
+
+            // Thread 0 keeps replacing the shared node and retiring the old one.
+            for (int i = 0; i < replacements; ++i)
+            {
+                PoisonableNode* old = src.exchange(new PoisonableNode(), std::memory_order_acq_rel);
+                domain.retire(0, old, &janitor);
+            }
+
+            stop.store(true, std::memory_order_release);
+
+            for (auto& t : readers)
+                t.join();
+        }
+
+        EXPECT_EQ(poisonedReads.load(), 0);
+        EXPECT_GT(janitor.reclaimed.size(), 0u);
+
+        for (PoisonableNode* node : janitor.reclaimed)
+            delete node;
+
+        delete src.load();
     }
 
     // ------------------------------------------------------------
@@ -127,7 +237,7 @@ namespace dory::data_structures::memory_reclamation::hazard_pointers::tests
 
         {
             auto guard = domain.makeGuard(0, 0);
-            guard.protectPointer(&node);
+            guard.publishPointer(&node);
 
             domain.retire(0, &node, &janitor);
             domain.collect(0);
@@ -157,6 +267,26 @@ namespace dory::data_structures::memory_reclamation::hazard_pointers::tests
         EXPECT_NO_THROW(domain.collect(0));
     }
 
+    TEST(HazardPointersTest, ScanRemovesNodesWithNullJanitorSoTheyDoNotFillTheRetireList)
+    {
+        DomainType<2, 2, 8> domain;
+        RecordingJanitor janitor;
+
+        TestNode nodes[8];
+        for (TestNode& node : nodes)
+            domain.retire(0, &node, nullptr);
+
+        domain.collect(0);
+
+        // If the null-janitor nodes stayed in the list, it would still be full and this node would be dropped.
+        TestNode node { 10 };
+        domain.retire(0, &node, &janitor);
+        domain.collect(0);
+
+        ASSERT_EQ(janitor.cleaned.size(), 1u);
+        EXPECT_EQ(janitor.cleaned[0], &node);
+    }
+
     TEST(HazardPointersTest, ScanAllReclaimsAcrossAllRetireLists)
     {
         DomainType<3, 2, 8> domain;
@@ -184,7 +314,7 @@ namespace dory::data_structures::memory_reclamation::hazard_pointers::tests
         TestNode node { 88 };
 
         auto otherThreadGuard = domain.makeGuard(1, 1);
-        otherThreadGuard.protectPointer(&node);
+        otherThreadGuard.publishPointer(&node);
 
         domain.retire(0, &node, &janitor);
         domain.collect(0);
@@ -212,7 +342,7 @@ namespace dory::data_structures::memory_reclamation::hazard_pointers::tests
         TestNode n3 { 3 };
 
         auto guard = domain.makeGuard(0, 0);
-        guard.protectPointer(&n2);
+        guard.publishPointer(&n2);
 
         domain.retire(0, &n1, &janitor);
         domain.retire(0, &n2, &janitor);
@@ -282,7 +412,7 @@ namespace dory::data_structures::memory_reclamation::hazard_pointers::tests
         {
             DomainType<2, 2, 8> domain;
             auto guard = domain.makeGuard(0, 0);
-            guard.protectPointer(&node);
+            guard.publishPointer(&node);
 
             domain.retire(1, &node, &janitor);
             domain.drain();

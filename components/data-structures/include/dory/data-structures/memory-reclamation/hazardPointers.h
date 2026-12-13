@@ -33,6 +33,9 @@ namespace dory::data_structures::memory_reclamation::hazard_pointers
         static constexpr SizeType maxRetiredPerThread = MaxRetiredPerThread;
         static constexpr SizeType pointerSlotsPerThread = PointerSlotsPerThread;
         static constexpr SizeType maxHazards = MaxThreads * PointerSlotsPerThread;
+
+        // At most maxHazards retired nodes can be protected, so with a larger list a collect always makes room
+        static_assert(MaxRetiredPerThread > maxHazards, "HazardPointersDomainTraits: MaxRetiredPerThread must be greater than MaxThreads * PointerSlotsPerThread");
     };
 
     template <typename TDomainTraits>
@@ -43,8 +46,16 @@ namespace dory::data_structures::memory_reclamation::hazard_pointers
     private:
         std::array<HazardSlot, TDomainTraits::maxHazards> _hazards {};
 
+    public:
+        HazardPointersDomain() = default;
+
+        ~HazardPointersDomain()
+        {
+            this->drain();
+        }
+
     private:
-        static SizeType getPointerSlotImpl(ThreadId threadId, PointerToken pointerToken)
+        static SizeType getSlotIndexImpl(ThreadId threadId, PointerToken pointerToken)
         {
             return getHazardIndex(threadId, pointerToken);
         }
@@ -62,21 +73,33 @@ namespace dory::data_structures::memory_reclamation::hazard_pointers
 
         void occupyPointerSlotImpl(void* ptr, const SizeType pointerSlot)
         {
-            _hazards[pointerSlot].ptr.store(ptr, std::memory_order_release);
+            _hazards[pointerSlot].ptr.store(ptr, std::memory_order_relaxed);
+
+            // Store → load barrier: the hazard must be visible to scanners before the caller validates the pointer.
+            // Pairs with the fence in collectImpl.
+            std::atomic_thread_fence(std::memory_order_seq_cst);
         }
 
         template <typename T>
-        T* occupyAtomicPointerSlotImpl(std::atomic<T*>& src, const SizeType pointerSlot)
+        T* occupyPointerSlotImpl(const std::atomic<T*>& src, const SizeType pointerSlot)
         {
-            T* ptr = nullptr;
-            do
-            {
-                ptr = src.load(std::memory_order_acquire);
-                _hazards[pointerSlot].ptr.store(ptr, std::memory_order_release);
-            }
-            while (ptr != src.load(std::memory_order_acquire));
+            T* ptr = src.load(std::memory_order_relaxed);
 
-            return ptr;
+            for (;;)
+            {
+                _hazards[pointerSlot].ptr.store(ptr, std::memory_order_relaxed);
+
+                // Store → load barrier: either a scanner sees the hazard, or the validation load below sees the unlink.
+                // Pairs with the fence in collectImpl.
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+
+                // The validation load is also the next candidate, so every iteration loads src only once.
+                T* current = src.load(std::memory_order_acquire);
+                if (current == ptr)
+                    return ptr;
+
+                ptr = current;
+            }
         }
 
         void retireImpl(ThreadId threadIndex, void* ptr, Janitor* janitor) noexcept
@@ -91,7 +114,8 @@ namespace dory::data_structures::memory_reclamation::hazard_pointers
 
                 if (retired.full())
                 {
-                    assert::debug(false, "HazardPointers::Domain::retire: Hazard pointer retire list full");
+                    // Every retired node is still protected and the node is dropped (leaked).
+                    assert::release(false, "HazardPointers::Domain::retire: retire list full, retired node is leaked");
                     return;
                 }
             }
@@ -108,6 +132,10 @@ namespace dory::data_structures::memory_reclamation::hazard_pointers
         void collectImpl(ThreadId threadId) noexcept
         {
             assert::debug(threadId < TDomainTraits::maxThreads, "HazardPointers::Domain::scan: Thread index is out of range");
+
+            // Store → load barrier: unlinks of retired nodes must be visible before the hazards are read.
+            // Pairs with the fences in occupyPointerSlotImpl.
+            std::atomic_thread_fence(std::memory_order_seq_cst);
 
             // Snapshot all hazard pointers into a local fixed array
             std::array<void*, TDomainTraits::maxHazards> snapshot {};

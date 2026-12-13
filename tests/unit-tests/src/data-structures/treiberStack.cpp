@@ -1,38 +1,128 @@
 #include <barrier>
 #include <gtest/gtest.h>
 #include <thread>
+#include <utility>
 
 #include <dory/data-structures/containers/lockfree/stack.h>
 #include <dory/memory/allocators/general/systemAllocator.h>
 #include <dory/data-structures/memory-reclamation/retireList.h>
 #include <dory/data-structures/memory-reclamation/hazardPointers.h>
+#include <dory/data-structures/memory-reclamation/epochBasedReclamation.h>
 
 namespace dory::data_structures::containers::lockfree::tests
 {
     using TestAllocator = memory::allocators::general::SystemAllocator;
     using HazardPointerDomainType = memory_reclamation::hazard_pointers::HazardPointersDomain<memory_reclamation::hazard_pointers::HazardPointersDomainTraits<8, 2, 128>>;
+    using EpochBasedDomainType = memory_reclamation::ebr::EpochBasedDomain<memory_reclamation::ebr::EpochBasedDomainTraits<8, 128, TestAllocator>>;
 
-    template <typename T>
-    using Stack = HazardTreiberStack<T, HazardPointerDomainType, TestAllocator>;
+    // Only the EBR domain needs an allocator, for its overflow blocks
+    template <typename TDomain>
+    TDomain makeDomain(TestAllocator& blockAllocator)
+    {
+        if constexpr (std::is_same_v<TDomain, EpochBasedDomainType>)
+            return TDomain(blockAllocator);
+        else
+            return TDomain();
+    }
+
+    template <typename TDomain, typename T>
+    using Stack = TreiberStack<T, TDomain, TestAllocator>;
+
+    // ---------------------------------------------------------------------
+    // Every test runs once per memory reclamation domain
+    // ---------------------------------------------------------------------
+
+    using ReclamationDomains = ::testing::Types<HazardPointerDomainType, EpochBasedDomainType>;
+
+    struct ReclamationDomainNames
+    {
+        template <typename TDomain>
+        static std::string GetName(int)
+        {
+            if constexpr (std::is_same_v<TDomain, HazardPointerDomainType>)
+                return "HazardPointers";
+            else
+                return "EpochBased";
+        }
+    };
+
+    // Fails the test if any assert fires while it runs, for example when a retire list overflows and a node is
+    // leaked. Asserts are only reported when a handler is installed, so without this an overflow would go unnoticed.
+    class AssertCountingTest: public ::testing::Test
+    {
+    private:
+        static inline std::atomic<int> _failedAsserts { 0 };
+        static inline std::atomic<const char*> _firstMessage { nullptr };
+
+        assert::AssertBase::AssertFailureHandlerType _previousDebugHandler;
+        assert::AssertBase::AssertFailureHandlerType _previousInHouseHandler;
+        assert::AssertBase::AssertFailureHandlerType _previousReleaseHandler;
+
+        static void onAssert(const char* message)
+        {
+            const char* expected = nullptr;
+            _firstMessage.compare_exchange_strong(expected, message);
+            _failedAsserts.fetch_add(1, std::memory_order_relaxed);
+        }
+
+    protected:
+        void SetUp() override
+        {
+            _failedAsserts = 0;
+            _firstMessage = nullptr;
+
+            _previousDebugHandler = std::exchange(assert::DebugAssert::assertFailureHandler, &onAssert);
+            _previousInHouseHandler = std::exchange(assert::InHouseAssert::assertFailureHandler, &onAssert);
+            _previousReleaseHandler = std::exchange(assert::Assert::assertFailureHandler, &onAssert);
+        }
+
+        void TearDown() override
+        {
+            assert::DebugAssert::assertFailureHandler = std::move(_previousDebugHandler);
+            assert::InHouseAssert::assertFailureHandler = std::move(_previousInHouseHandler);
+            assert::Assert::assertFailureHandler = std::move(_previousReleaseHandler);
+
+            const char* message = _firstMessage.load();
+            EXPECT_EQ(_failedAsserts.load(), 0) << "First failed assert: " << (message ? message : "");
+        }
+    };
+
+    template <typename TDomain>
+    class TreiberStackTest: public AssertCountingTest
+    {};
+
+    template <typename TDomain>
+    class TreiberStackPayloadTest: public AssertCountingTest
+    {};
+
+    template <typename TDomain>
+    class TreiberStackStressTest: public AssertCountingTest
+    {};
+
+    TYPED_TEST_SUITE(TreiberStackTest, ReclamationDomains, ReclamationDomainNames);
+    TYPED_TEST_SUITE(TreiberStackPayloadTest, ReclamationDomains, ReclamationDomainNames);
+    TYPED_TEST_SUITE(TreiberStackStressTest, ReclamationDomains, ReclamationDomainNames);
 
     // ---------------------------------------------------------------------
     // Tests
     // ---------------------------------------------------------------------
 
-    TEST(HazardTreiberStackTest, NewStackIsEmpty)
+    TYPED_TEST(TreiberStackTest, NewStackIsEmpty)
     {
-        HazardPointerDomainType domain;
+        TestAllocator blockAllocator;
+        TypeParam domain = makeDomain<TypeParam>(blockAllocator);
         TestAllocator allocator;
-        Stack<int> stack(domain, allocator);
+        Stack<TypeParam, int> stack(domain, allocator);
 
         EXPECT_TRUE(stack.empty());
     }
 
-    TEST(HazardTreiberStackTest, PopOnEmptyStackReturnsNullopt)
+    TYPED_TEST(TreiberStackTest, PopOnEmptyStackReturnsNullopt)
     {
-        HazardPointerDomainType domain;
+        TestAllocator blockAllocator;
+        TypeParam domain = makeDomain<TypeParam>(blockAllocator);
         TestAllocator allocator;
-        Stack<int> stack(domain, allocator);
+        Stack<TypeParam, int> stack(domain, allocator);
 
         auto result = stack.pop(static_cast<ThreadId>(0));
 
@@ -40,11 +130,12 @@ namespace dory::data_structures::containers::lockfree::tests
         EXPECT_TRUE(stack.empty());
     }
 
-    TEST(HazardTreiberStackTest, PushThenPopSingleElement)
+    TYPED_TEST(TreiberStackTest, PushThenPopSingleElement)
     {
-        HazardPointerDomainType domain;
+        TestAllocator blockAllocator;
+        TypeParam domain = makeDomain<TypeParam>(blockAllocator);
         TestAllocator allocator;
-        Stack<int> stack(domain, allocator);
+        Stack<TypeParam, int> stack(domain, allocator);
 
         stack.push(42);
 
@@ -57,11 +148,12 @@ namespace dory::data_structures::containers::lockfree::tests
         EXPECT_TRUE(stack.empty());
     }
 
-    TEST(HazardTreiberStackTest, PopFollowsLifoOrder)
+    TYPED_TEST(TreiberStackTest, PopFollowsLifoOrder)
     {
-        HazardPointerDomainType domain;
+        TestAllocator blockAllocator;
+        TypeParam domain = makeDomain<TypeParam>(blockAllocator);
         TestAllocator allocator;
-        Stack<int> stack(domain, allocator);
+        Stack<TypeParam, int> stack(domain, allocator);
 
         stack.push(1);
         stack.push(2);
@@ -83,11 +175,12 @@ namespace dory::data_structures::containers::lockfree::tests
         EXPECT_TRUE(stack.empty());
     }
 
-    TEST(HazardTreiberStackTest, InterleavedPushAndPopWorksCorrectly)
+    TYPED_TEST(TreiberStackTest, InterleavedPushAndPopWorksCorrectly)
     {
-        HazardPointerDomainType domain;
+        TestAllocator blockAllocator;
+        TypeParam domain = makeDomain<TypeParam>(blockAllocator);
         TestAllocator allocator;
-        Stack<int> stack(domain, allocator);
+        Stack<TypeParam, int> stack(domain, allocator);
 
         stack.push(10);
         stack.push(20);
@@ -111,11 +204,12 @@ namespace dory::data_structures::containers::lockfree::tests
         EXPECT_TRUE(stack.empty());
     }
 
-    TEST(HazardTreiberStackTest, SupportsMoveOnlyTypes)
+    TYPED_TEST(TreiberStackTest, SupportsMoveOnlyTypes)
     {
-        HazardPointerDomainType domain;
+        TestAllocator blockAllocator;
+        TypeParam domain = makeDomain<TypeParam>(blockAllocator);
         TestAllocator allocator;
-        Stack<std::unique_ptr<int>> stack(domain, allocator);
+        Stack<TypeParam, std::unique_ptr<int>> stack(domain, allocator);
 
         stack.push(std::make_unique<int>(1337));
 
@@ -127,11 +221,12 @@ namespace dory::data_structures::containers::lockfree::tests
         EXPECT_TRUE(stack.empty());
     }
 
-    TEST(HazardTreiberStackTest, MultipleProducersSingleConsumerAllValuesAreRecovered)
+    TYPED_TEST(TreiberStackTest, MultipleProducersSingleConsumerAllValuesAreRecovered)
     {
-        HazardPointerDomainType domain;
+        TestAllocator blockAllocator;
+        TypeParam domain = makeDomain<TypeParam>(blockAllocator);
         TestAllocator allocator;
-        Stack<int> stack(domain, allocator);
+        Stack<TypeParam, int> stack(domain, allocator);
 
         constexpr int producerCount = 4;
         constexpr int itemsPerProducer = 1000;
@@ -179,11 +274,12 @@ namespace dory::data_structures::containers::lockfree::tests
         EXPECT_TRUE(stack.empty());
     }
 
-    TEST(HazardTreiberStackTest, MultipleProducersMultipleConsumersRecoverEveryValueExactlyOnce)
+    TYPED_TEST(TreiberStackTest, MultipleProducersMultipleConsumersRecoverEveryValueExactlyOnce)
     {
-        HazardPointerDomainType domain;
+        TestAllocator blockAllocator;
+        TypeParam domain = makeDomain<TypeParam>(blockAllocator);
         TestAllocator allocator;
-        Stack<int> stack(domain, allocator);
+        Stack<TypeParam, int> stack(domain, allocator);
 
         constexpr int producerCount = 4;
         constexpr int consumerCount = 4;
@@ -402,11 +498,12 @@ namespace dory::data_structures::containers::lockfree::tests
     // Payload tests
     // ---------------------------------------------------------------------
 
-    TEST(HazardTreiberStackPayloadTest, LargePayloadRoundTripsWithoutCorruption)
+    TYPED_TEST(TreiberStackPayloadTest, LargePayloadRoundTripsWithoutCorruption)
     {
-        HazardPointerDomainType domain;
+        TestAllocator blockAllocator;
+        TypeParam domain = makeDomain<TypeParam>(blockAllocator);
         TestAllocator allocator;
-        Stack<LargePayload> stack(domain, allocator);
+        Stack<TypeParam, LargePayload> stack(domain, allocator);
 
         for (int i = 0; i < 100; ++i)
             stack.push(LargePayload{i});
@@ -423,11 +520,12 @@ namespace dory::data_structures::containers::lockfree::tests
         EXPECT_TRUE(stack.empty());
     }
 
-    TEST(HazardTreiberStackPayloadTest, MoveOnlyPayloadRoundTripsCorrectly)
+    TYPED_TEST(TreiberStackPayloadTest, MoveOnlyPayloadRoundTripsCorrectly)
     {
-        HazardPointerDomainType domain;
+        TestAllocator blockAllocator;
+        TypeParam domain = makeDomain<TypeParam>(blockAllocator);
         TestAllocator allocator;
-        Stack<MoveOnlyPayload> stack(domain, allocator);
+        Stack<TypeParam, MoveOnlyPayload> stack(domain, allocator);
 
         stack.push(MoveOnlyPayload{7});
         stack.push(MoveOnlyPayload{11});
@@ -451,14 +549,15 @@ namespace dory::data_structures::containers::lockfree::tests
         EXPECT_TRUE(stack.empty());
     }
 
-    TEST(HazardTreiberStackPayloadTest, NoPayloadInstancesRemainAfterDrain)
+    TYPED_TEST(TreiberStackPayloadTest, NoPayloadInstancesRemainAfterDrain)
     {
         LiveTrackedPayload::reset();
 
         {
-            HazardPointerDomainType domain;
+            TestAllocator blockAllocator;
+            TypeParam domain = makeDomain<TypeParam>(blockAllocator);
             TestAllocator allocator;
-            Stack<LiveTrackedPayload> stack(domain, allocator);
+            Stack<TypeParam, LiveTrackedPayload> stack(domain, allocator);
 
             constexpr int count = 100;
 
@@ -478,11 +577,12 @@ namespace dory::data_structures::containers::lockfree::tests
         EXPECT_EQ(LiveTrackedPayload::liveCount.load(std::memory_order_relaxed), 0);
     }
 
-    TEST(HazardTreiberStackPayloadTest, LargePayloadConcurrentProducerConsumerIntegrity)
+    TYPED_TEST(TreiberStackPayloadTest, LargePayloadConcurrentProducerConsumerIntegrity)
     {
-        HazardPointerDomainType domain;
+        TestAllocator blockAllocator;
+        TypeParam domain = makeDomain<TypeParam>(blockAllocator);
         TestAllocator allocator;
-        Stack<LargePayload> stack(domain, allocator);
+        Stack<TypeParam, LargePayload> stack(domain, allocator);
 
         constexpr int producerCount = 4;
         constexpr int consumerCount = 4;
@@ -569,11 +669,12 @@ namespace dory::data_structures::containers::lockfree::tests
     // Stress tests
     // ---------------------------------------------------------------------
 
-    TEST(HazardTreiberStackStressTest, HighContentionBalancedPushPop)
+    TYPED_TEST(TreiberStackStressTest, HighContentionBalancedPushPop)
     {
-        HazardPointerDomainType domain;
+        TestAllocator blockAllocator;
+        TypeParam domain = makeDomain<TypeParam>(blockAllocator);
         TestAllocator allocator;
-        Stack<int> stack(domain, allocator);
+        Stack<TypeParam, int> stack(domain, allocator);
 
         constexpr int threadCount = 8;
         constexpr int opsPerThread = 50000;
@@ -632,11 +733,12 @@ namespace dory::data_structures::containers::lockfree::tests
         EXPECT_TRUE(stack.empty());
     }
 
-    TEST(HazardTreiberStackStressTest, ManyProducersManyConsumersUniqueValuesNoLossNoDuplication)
+    TYPED_TEST(TreiberStackStressTest, ManyProducersManyConsumersUniqueValuesNoLossNoDuplication)
     {
-        HazardPointerDomainType domain;
+        TestAllocator blockAllocator;
+        TypeParam domain = makeDomain<TypeParam>(blockAllocator);
         TestAllocator allocator;
-        Stack<int> stack(domain, allocator);
+        Stack<TypeParam, int> stack(domain, allocator);
 
         constexpr int producerCount = 8;
         constexpr int consumerCount = 8;
@@ -725,11 +827,12 @@ namespace dory::data_structures::containers::lockfree::tests
         EXPECT_TRUE(stack.empty());
     }
 
-    TEST(HazardTreiberStackStressTest, RepeatedFillAndDrainCycles)
+    TYPED_TEST(TreiberStackStressTest, RepeatedFillAndDrainCycles)
     {
-        HazardPointerDomainType domain;
+        TestAllocator blockAllocator;
+        TypeParam domain = makeDomain<TypeParam>(blockAllocator);
         TestAllocator allocator;
-        Stack<int> stack(domain, allocator);
+        Stack<TypeParam, int> stack(domain, allocator);
 
         constexpr int cycles = 100;
         constexpr int itemsPerCycle = 5000;
@@ -765,11 +868,12 @@ namespace dory::data_structures::containers::lockfree::tests
         }
     }
 
-    TEST(HazardTreiberStackStressTest, SoakTestForFixedDuration)
+    TYPED_TEST(TreiberStackStressTest, SoakTestForFixedDuration)
     {
-        HazardPointerDomainType domain;
+        TestAllocator blockAllocator;
+        TypeParam domain = makeDomain<TypeParam>(blockAllocator);
         TestAllocator allocator;
-        Stack<int> stack(domain, allocator);
+        Stack<TypeParam, int> stack(domain, allocator);
 
         constexpr int threadCount = 8;
         const auto duration = std::chrono::seconds(2);

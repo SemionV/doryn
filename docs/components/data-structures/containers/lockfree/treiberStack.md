@@ -1,8 +1,8 @@
-# Hazard Treiber Stack
+# Treiber Stack
 
 ## Overview
 
-The **Hazard Treiber Stack** is a **lock-free, thread-safe stack** based on the classic **Treiber stack algorithm**.  
+The **Treiber Stack** is a **lock-free, thread-safe stack** based on the classic **Treiber stack algorithm**.  
 It supports concurrent `push` and `pop` operations without locks and uses **hazard pointers** for safe memory reclamation.
 
 This implementation guarantees:
@@ -81,7 +81,7 @@ This prevents **use-after-free** and eliminates the need for locks.
 
 ```
 template <typename T, typename DomainT, typename TAllocator, LabelType AllocLabel = {}>
-class HazardTreiberStack
+class TreiberStack
 ```
 
 ### Template Parameters
@@ -100,7 +100,7 @@ class HazardTreiberStack
 ## Constructor
 
 ```
-explicit HazardTreiberStack(DomainT& domain, TAllocator& allocator) noexcept;
+explicit TreiberStack(DomainT& domain, TAllocator& allocator) noexcept;
 ```
 
 Creates a stack bound to:
@@ -312,7 +312,7 @@ Costs:
 HazardPointerDomain domain;
 Allocator allocator;
 
-HazardTreiberStack<int, HazardPointerDomain, Allocator> stack(domain, allocator);
+TreiberStack<int, HazardPointerDomain, Allocator> stack(domain, allocator);
 
 stack.push(10);
 stack.push(20);

@@ -37,9 +37,11 @@ namespace dory::data_structures::memory_reclamation
             for (u32 read = 0; read < count; ++read)
             {
                 TRetiredNode& retiredNode = nodes[read];
-                if (canReclaim(retiredNode) && retiredNode.janitor != nullptr)
+                if (canReclaim(retiredNode))
                 {
-                    retiredNode.janitor->cleanup(retiredNode.ptr);
+                    // A node without a janitor needs no cleanup, but it must still leave the list
+                    if (retiredNode.janitor != nullptr)
+                        retiredNode.janitor->cleanup(retiredNode.ptr);
                 }
                 else
                 {

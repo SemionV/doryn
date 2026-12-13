@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <dory/types.h>
 
 #include "types.h"
@@ -56,16 +57,20 @@ namespace dory::data_structures::memory_reclamation
                 _domain->clearPointerSlot(_pointerSlot);
         }
 
-        void protectPointer(void* ptr) noexcept
+        //Publish a pointer without validation: the caller must make sure the node is still reachable
+        template <typename T>
+        void publishPointer(T* ptr) noexcept
         {
             assert::debug(_domain, "MemoryReclamation::Guard: Domain pointer is nullptr");
             _domain->occupyPointerSlot(ptr, _pointerSlot);
         }
 
+        //Load a pointer from src, publish it and validate that src still points to it
         template <typename T>
-        T* protectAtomicPointer(std::atomic<T*>& src) noexcept
+        T* protectPointer(const std::atomic<T*>& src) noexcept
         {
-            return _domain->occupyAtomicPointerSlot(src, _pointerSlot);
+            assert::debug(_domain, "MemoryReclamation::Guard: Domain pointer is nullptr");
+            return _domain->occupyPointerSlot(src, _pointerSlot);
         }
     };
 }

@@ -1,5 +1,25 @@
 # Development log
 
+Systems and Foundations:
+* Concurrent data structures
+  * Lockfree
+    * EBR & Hazard pointers
+    * Stack
+    * Queue
+* Memory management system
+  * Use the MMS in the engine
+  * Use MMS in third-party libraries
+* Event system
+* Task system
+* Hot reload
+* Application layers
+
+Roadmap:
+* Engine bootstrap
+* Scene loading
+* Scene updates
+* Scene rendering
+
 Unwinding problems:
 * Camera moving in the Scene
   * Window and views layouts
